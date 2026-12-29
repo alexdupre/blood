@@ -401,10 +401,17 @@ priv fn pkg_cache_restage_nested(cache: str, staged: str, hash: str, mut cleanup
     let dest = "$cache/${hash[7..hash.len()]}"
     if !pkg_cache_source_pin_matches(dest, hash) { fail pkg_cache_conflict_fault(dest) }
     pkg_seal_dir_mode(staged)?
-    if !(std.os.target() is .Windows | .Wasm) {
-        try { std.os.exchange(staged, dest)? } catch {
-            std.os.Errno { code } => fail pkg_cache_restage_fault(dest, code)
+    let exchanged = if std.os.target() is .Windows | .Wasm { false } else {
+        try { std.os.exchange(staged, dest)?; true } catch {
+            // These are distinct, validated sibling trees. FreeBSD 15.1 knows
+            // renameat2 but rejects the 15.2 EXCHANGE flag with EINVAL.
+            std.os.Errno { code } => if std.os.target() is .FreeBsd &&
+                (code == std.os.ENOTSUP || code == std.os.ENOSYS || code == std.os.EINVAL) {
+                false
+            } else { fail pkg_cache_restage_fault(dest, code) },
         }
+    }
+    if exchanged {
         if !pkg_cache_source_pin_matches(staged, hash) {
             cleanup_staged = false
             fail pkg_cache_conflict_fault(staged)
@@ -413,7 +420,7 @@ priv fn pkg_cache_restage_nested(cache: str, staged: str, hash: str, mut cleanup
         return
     }
 
-    // Windows has no directory exchange. Keep the previous entry until the staged rename
+    // Without directory exchange, keep the previous entry until the staged rename
     // succeeds, and restore it if publication fails without a competing entry taking its place.
     let previous_dir = try { std.os.temp_dir(cache, "legacy")? } catch {
         std.os.Errno { code } => fail pkg_cache_restage_fault(dest, code)
